@@ -87,7 +87,7 @@ pre{background:var(--s2);border-radius:10px;padding:10px;overflow:auto;max-heigh
     <div class="row" style="margin-top:8px"><button id="ns">Save</button><button class="d" id="nd">Delete</button><span class="mut" id="nm"></span></div></div>
   </div>
   <div class="card"><h2>Workspace files</h2>
-    <p class="mut mono" id="fp"></p><div id="files"></div><pre id="fv" class="hidden"></pre>
+    <p class="mut mono" id="fp"></p><div class="row"><input type="file" id="up"><button id="upb">Upload to inbox</button></div><div id="files"></div><img id="fi" class="hidden" alt="" style="max-width:100%;border-radius:8px;margin-top:8px"><pre id="fv" class="hidden"></pre>
   </div>
   <div class="card"><h2>AI providers</h2><div id="provs"></div></div>
   <div class="card wide"><h2>Activity</h2><div class="log mono" id="log"></div></div>
@@ -153,10 +153,13 @@ function loadFiles(path){
   api('GET','/v1/files?path='+encodeURIComponent(dir)).then(function(j){var f=$('files');clear(f);
     if(dir!=='.')f.appendChild(h('div',{'class':'item'},[h('span',{text:'..'}),h('button',{text:'Up',on:{click:function(){var a=dir.split('/');a.pop();loadFiles(a.join('/')||'.');}}})]));
     var it=j.items||[];if(!it.length&&dir==='.')f.appendChild(h('p',{'class':'mut',text:'Empty. Files she writes will show here.'}));
-    it.forEach(function(x){var full=dir==='.'?x.name:dir+'/'+x.name;f.appendChild(h('div',{'class':'item'},[h('div',{'class':'t',text:x.name+(x.dir?'/':'')}),h('div',{'class':'row'},[h('span',{'class':'mut',text:x.dir?'':x.size+' B'}),h('button',{text:x.dir?'Open':'View',on:{click:function(){x.dir?loadFiles(full):viewFile(full);}}})])]));});
+    it.forEach(function(x){var full=dir==='.'?x.name:dir+'/'+x.name;f.appendChild(h('div',{'class':'item'},[h('div',{'class':'t',text:x.name+(x.dir?'/':'')}),h('div',{'class':'row'},[h('span',{'class':'mut',text:x.dir?'':x.size+' B'}),h('button',{text:x.dir?'Open':'View',on:{click:function(){x.dir?loadFiles(full):viewFile(full);}}}),x.dir?null:h('button',{text:'Get',on:{click:function(){getFile(full,x.name,false);}}})])]));});
   }).catch(function(e){$('files').textContent=e.message;});
 }
-function viewFile(p){api('GET','/v1/files/read?path='+encodeURIComponent(p)).then(function(j){var v=$('fv');v.textContent=j.text;v.classList.remove('hidden');}).catch(function(e){$('fv').textContent=e.message;$('fv').classList.remove('hidden');});}
+function getFile(p,name,show){fetch('/v1/files/raw?path='+encodeURIComponent(p),{headers:{'Authorization':'Bearer '+tok}}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.blob();}).then(function(b){var u=URL.createObjectURL(b);if(show){var i=$('fi');i.src=u;i.classList.remove('hidden');$('fv').classList.add('hidden');}else{var a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();}}).catch(function(e){$('fv').textContent=e.message;$('fv').classList.remove('hidden');});}
+var IMG=/\.(png|jpe?g|gif|webp)$/i;
+$('upb').addEventListener('click',function(){var f=$('up').files[0];if(!f)return;if(f.size>10000000){alert('Max 10 MB');return;}var fr=new FileReader();fr.onload=function(){var s=String(fr.result);api('POST','/v1/upload',{name:f.name,data:s.slice(s.indexOf(',')+1)}).then(function(){$('up').value='';loadFiles('.');}).catch(function(e){alert(e.message);});};fr.readAsDataURL(f);});
+function viewFile(p){if(IMG.test(p)){$('fv').classList.add('hidden');return getFile(p,p,true);}$('fi').classList.add('hidden');api('GET','/v1/files/read?path='+encodeURIComponent(p)).then(function(j){var v=$('fv');v.textContent=j.text;v.classList.remove('hidden');}).catch(function(e){$('fv').textContent=e.message;$('fv').classList.remove('hidden');});}
 document.querySelectorAll('[data-m]').forEach(function(b){b.addEventListener('click',function(){api('POST','/v1/autonomy',{minutes:+b.dataset.m}).then(refresh);});});
 $('goals').addEventListener('input',function(){this.dataset.dirty='1';});
 $('gs').addEventListener('click',function(){api('POST','/v1/goals',{goals:$('goals').value}).then(function(){$('goals').dataset.dirty='';$('gm').textContent='Saved.';refresh();}).catch(function(e){$('gm').textContent=e.message;});});

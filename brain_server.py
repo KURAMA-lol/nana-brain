@@ -17,9 +17,11 @@ Every request needs the header  Authorization: Bearer <BRAIN_TOKEN>.
   GET    /v1/tasks/due             tasks that are due now (leased for 10 min so two phones do not run the same one)
   POST   /v1/tasks/<id>/done       body {"result": "..."}  repeating tasks move to their next time
 """
+import base64
 import hmac
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -91,12 +93,12 @@ class H(BaseHTTPRequestHandler):
         self.send(401, {"error": "unauthorized"})
         return False
 
-    def body(self):
+    def body(self, limit=None):
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             n = 0
-        if n > MAX_VALUE + 2000:
+        if n > (limit or MAX_VALUE + 2000):
             return None
         raw = self.rfile.read(n) if n > 0 else b""
         try:
@@ -236,7 +238,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         parts, q, path = self.route()
-        d = self.body()
+        d = self.body(16000000 if parts == ["v1", "upload"] else None)
         if d is None:
             return self.send(400, {"error": "bad json"})
         if parts == ["v1", "tasks"]:

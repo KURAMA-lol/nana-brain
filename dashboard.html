@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nana brain</title>
+<style>
+:root{--bg:#101214;--s1:#171a1d;--s2:#1f2327;--line:rgba(255,255,255,.09);--tx:#e9ebee;--tx2:#a0a7af;--mut:#6f767e;--ac:#7fd1b0;--onac:#0d1f18;--bad:#e5877d;--ok:#7fd1b0}
+@media (prefers-color-scheme:light){:root{--bg:#f4f5f6;--s1:#fff;--s2:#eef0f2;--line:rgba(0,0,0,.1);--tx:#16191c;--tx2:#4c545c;--mut:#7a828a;--ac:#1c7a58;--onac:#fff;--bad:#b4382c;--ok:#1c7a58}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:20px 16px 48px}
+h1{font-size:20px;font-weight:600;margin:0}
+h2{font-size:12px;font-weight:500;color:var(--tx2);margin:0 0 12px;letter-spacing:.02em}
+header{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:center;justify-content:space-between;margin-bottom:20px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--s1);border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:12px;color:var(--tx2)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--mut)}
+.on .dot{background:var(--ok)}.off .dot{background:var(--bad)}
+.grid{display:grid;gap:16px;grid-template-columns:1fr}
+@media(min-width:860px){.grid{grid-template-columns:1fr 1fr}.wide{grid-column:1/3}}
+.card{background:var(--s1);border:1px solid var(--line);border-radius:14px;padding:16px;min-width:0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row>.grow{flex:1;min-width:0}
+input,textarea,select{width:100%;background:var(--s2);color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit}
+textarea{resize:vertical;min-height:64px}
+input:focus,textarea:focus,select:focus{outline:2px solid var(--ac);outline-offset:-1px}
+button{font:inherit;background:var(--s2);color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:8px 12px;cursor:pointer}
+button:hover{border-color:var(--mut)}
+button.p{background:var(--ac);color:var(--onac);border-color:transparent;font-weight:500}
+button.d{color:var(--bad)}
+.item{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:9px 0;border-top:1px solid var(--line)}
+.item:first-child{border-top:0}
+.item .t{min-width:0;overflow-wrap:anywhere}
+.mut{color:var(--mut);font-size:13px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+.log{max-height:300px;overflow:auto}
+.log div{padding:5px 0;border-top:1px solid var(--line);display:flex;gap:10px}
+.log div:first-child{border-top:0}
+.log .k{color:var(--ac);min-width:62px}
+.chat{max-height:300px;overflow:auto;margin-bottom:10px;display:flex;flex-direction:column;gap:8px}
+.msg{padding:8px 11px;border-radius:12px;max-width:88%;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.user{align-self:flex-end;background:var(--ac);color:var(--onac)}
+.msg.assistant{align-self:flex-start;background:var(--s2)}
+pre{background:var(--s2);border-radius:10px;padding:10px;overflow:auto;max-height:280px;margin:10px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.err{color:var(--bad);font-size:13px;min-height:18px}
+.hidden{display:none!important}
+#login{max-width:380px;margin:18vh auto}
+.ask{border-color:var(--ac)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div id="login" class="card hidden">
+  <h1>Nana brain</h1>
+  <p class="mut">Enter the server token (BRAIN_TOKEN).</p>
+  <form id="lf"><input id="lt" type="password" autocomplete="current-password" placeholder="Token"><div class="row" style="margin-top:10px"><button class="p" type="submit">Open</button></div></form>
+  <p class="err" id="le"></p>
+</div>
+<div id="app" class="hidden">
+<header><h1>Nana brain</h1><div class="chips" id="chips"></div></header>
+<div class="grid">
+  <div class="card ask hidden wide" id="pendCard"><h2>Waiting for your answer</h2><div id="pend"></div></div>
+  <div class="card"><h2>Autonomy</h2>
+    <p id="auto" class="mut"></p>
+    <div class="row" style="margin-bottom:12px"><button data-m="30">30 min</button><button data-m="120">2 hours</button><button data-m="480">8 hours</button><button class="d" data-m="0">Off</button></div>
+    <label class="mut" for="goals">Goals she works on while autonomy is on</label>
+    <textarea id="goals" placeholder="For example: keep my notes tidy, check my mail every hour and summarise"></textarea>
+    <div class="row" style="margin-top:8px"><button id="gs">Save goals</button><span class="mut" id="gm"></span></div>
+  </div>
+  <div class="card"><h2>Chat</h2>
+    <div class="chat" id="chat"></div>
+    <form id="cf" class="row"><div class="grow"><input id="ci" placeholder="Say something" autocomplete="off"></div><button class="p" type="submit" id="cb">Send</button></form>
+    <p class="err" id="ce"></p>
+  </div>
+  <div class="card"><h2>Tasks</h2>
+    <div id="tasks"></div>
+    <form id="tf" style="margin-top:10px">
+      <input id="tp" placeholder="What should she do?">
+      <div class="row" style="margin-top:8px"><div class="grow"><input id="tw" type="datetime-local"></div><div class="grow"><select id="tr"><option value="">Once</option><option value="daily">Daily</option><option value="weekly">Weekly</option></select></div><button type="submit">Add</button></div>
+    </form>
+    <p class="err" id="te"></p>
+  </div>
+  <div class="card"><h2>Notes and memory</h2>
+    <div id="notes"></div>
+    <div style="margin-top:10px"><input id="nk" placeholder="Key (memory is shown to her every time)"><textarea id="nv" style="margin-top:8px" placeholder="Value"></textarea>
+    <div class="row" style="margin-top:8px"><button id="ns">Save</button><button class="d" id="nd">Delete</button><span class="mut" id="nm"></span></div></div>
+  </div>
+  <div class="card"><h2>Workspace files</h2>
+    <p class="mut mono" id="fp"></p><div id="files"></div><pre id="fv" class="hidden"></pre>
+  </div>
+  <div class="card"><h2>AI providers</h2><div id="provs"></div></div>
+  <div class="card wide"><h2>Activity</h2><div class="log mono" id="log"></div></div>
+</div>
+</div>
+</div>
+<script>
+(function(){
+var tok='';
+try{var m=location.hash.match(/t=([^&]+)/);if(m){tok=decodeURIComponent(m[1]);sessionStorage.setItem('nb',tok);history.replaceState(null,'',location.pathname);}else tok=sessionStorage.getItem('nb')||'';}catch(e){}
+var $=function(id){return document.getElementById(id)};
+function h(tag,props,kids){var e=document.createElement(tag);for(var k in (props||{})){if(k==='text')e.textContent=props[k];else if(k==='on')for(var ev in props.on)e.addEventListener(ev,props.on[ev]);else e.setAttribute(k,props[k]);}(kids||[]).forEach(function(c){if(c)e.appendChild(c)});return e;}
+function clear(e){while(e.firstChild)e.removeChild(e.firstChild);}
+function api(method,path,body){
+  return fetch(path,{method:method,headers:{'Authorization':'Bearer '+tok,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}).then(function(r){
+    return r.json().catch(function(){return {};}).then(function(j){
+      if(r.status===401){showLogin('That token was not accepted.');throw new Error('auth');}
+      if(!r.ok)throw new Error(j.error||('HTTP '+r.status));return j;});});
+}
+function showLogin(msg){tok='';try{sessionStorage.removeItem('nb');}catch(e){}$('app').classList.add('hidden');$('login').classList.remove('hidden');$('le').textContent=msg||'';}
+$('lf').addEventListener('submit',function(ev){ev.preventDefault();tok=$('lt').value.trim();if(!tok)return;try{sessionStorage.setItem('nb',tok);}catch(e){}$('lt').value='';$('login').classList.add('hidden');start();});
+function chip(text,on){return h('span',{'class':'chip '+(on===true?'on':on===false?'off':'')},[on===undefined?null:h('span',{'class':'dot'}),h('span',{text:text})]);}
+function when(ms){return new Date(ms).toLocaleString([], {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});}
+function dur(s){if(s<3600)return Math.floor(s/60)+' min';if(s<86400)return Math.floor(s/3600)+' h';return Math.floor(s/86400)+' d';}
+var cur=null;
+function render(d){
+  cur=d;
+  var c=$('chips');clear(c);
+  c.appendChild(chip(d.agent?'Brain on':'Brain waiting for an AI provider',d.agent));
+  c.appendChild(chip(d.telegram?(d.owner?'Telegram':'Telegram: no owner yet'):'Telegram off',d.telegram&&d.owner));
+  c.appendChild(chip(d.autonomy_min>0?'Autonomy '+d.autonomy_min+' min':'Autonomy off',d.autonomy_min>0));
+  if(d.uptime_s!==undefined)c.appendChild(chip('Up '+dur(d.uptime_s)));
+  var pc=$('pendCard');pc.classList.toggle('hidden',!(d.pending&&d.pending.length));
+  var p=$('pend');clear(p);
+  (d.pending||[]).forEach(function(x){p.appendChild(h('div',{'class':'item'},[h('div',{'class':'t',text:x.desc}),h('div',{'class':'row'},[h('button',{'class':'p',text:'Allow',on:{click:function(){answer(x.id,true)}}}),h('button',{text:'Deny',on:{click:function(){answer(x.id,false)}}})])]));});
+  $('auto').textContent=d.autonomy_min>0?('On for '+d.autonomy_min+' more minutes. She acts without asking and works on the goals.'):'Off. She asks you before changing anything.';
+  var g=$('goals');if(document.activeElement!==g&&!g.dataset.dirty)g.value=d.goals||'';
+  var ch=$('chat');var atEnd=ch.scrollTop+ch.clientHeight>=ch.scrollHeight-20;clear(ch);
+  (d.chat||[]).forEach(function(m){ch.appendChild(h('div',{'class':'msg '+(m[0]==='assistant'?'assistant':'user'),text:m[1]}));});
+  if(atEnd)ch.scrollTop=ch.scrollHeight;
+  var t=$('tasks');clear(t);
+  if(!d.tasks||!d.tasks.length)t.appendChild(h('p',{'class':'mut',text:'No tasks.'}));
+  (d.tasks||[]).forEach(function(x){t.appendChild(h('div',{'class':'item'},[h('div',{'class':'t'},[h('div',{text:x.prompt}),h('div',{'class':'mut',text:when(x.at)+' · '+(x.repeat||'once')})]),h('button',{'class':'d',text:'Cancel',on:{click:function(){api('DELETE','/v1/tasks/'+encodeURIComponent(x.id)).then(refresh)}}})]));});
+  var pv=$('provs');clear(pv);
+  if(!d.providers||!d.providers.length)pv.appendChild(h('p',{'class':'mut',text:'None yet. In the Nana app open Settings > Connected Apps > Brain server and turn on sharing of your AI providers.'}));
+  (d.providers||[]).forEach(function(x){pv.appendChild(h('div',{'class':'item'},[h('div',{'class':'t'},[h('div',{text:x.name+' · '+x.model}),h('div',{'class':'mut',text:x.type+(x.tags?' · '+x.tags:'')+(x.has_key?'':' · no key')})]),h('span',{'class':'mut',text:x.cooling?'cooling down':(d.last_provider===x.name?'last used':'')})]));});
+  if(d.last_error)pv.appendChild(h('p',{'class':'err',text:'Last error: '+d.last_error}));
+  var lg=$('log');clear(lg);
+  (d.log||[]).slice().reverse().forEach(function(x){lg.appendChild(h('div',{},[h('span',{'class':'k',text:x.k}),h('span',{'class':'mut',text:new Date(x.t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})}),h('span',{text:x.x})]));});
+}
+function answer(id,ok){api('POST','/v1/approvals/'+encodeURIComponent(id),{ok:ok}).then(refresh);}
+function loadNotes(){
+  api('GET','/v1/kv').then(function(j){var n=$('notes');clear(n);var it=j.items||[];if(!it.length)n.appendChild(h('p',{'class':'mut',text:'No notes yet.'}));
+    it.forEach(function(x){n.appendChild(h('div',{'class':'item'},[h('div',{'class':'t'},[h('div',{text:x.key}),h('div',{'class':'mut',text:x.value.slice(0,80)})]),h('button',{text:'Open',on:{click:function(){openNote(x.key)}}})]));});}).catch(function(){});
+}
+function kp(k){return k.split('/').map(encodeURIComponent).join('/');}
+function openNote(k){api('GET','/v1/kv/'+kp(k)).then(function(j){$('nk').value=k;$('nv').value=j.value;$('nm').textContent='';}).catch(function(e){$('nm').textContent=e.message;});}
+$('ns').addEventListener('click',function(){var k=$('nk').value.trim();if(!k)return;api('PUT','/v1/kv/'+kp(k),{value:$('nv').value}).then(function(){$('nm').textContent='Saved.';loadNotes();}).catch(function(e){$('nm').textContent=e.message;});});
+$('nd').addEventListener('click',function(){var k=$('nk').value.trim();if(!k||!confirm('Delete '+k+'?'))return;api('DELETE','/v1/kv/'+kp(k)).then(function(){$('nk').value='';$('nv').value='';$('nm').textContent='Deleted.';loadNotes();});});
+var dir='.';
+function loadFiles(path){
+  dir=path||'.';$('fv').classList.add('hidden');$('fp').textContent='workspace/'+(dir==='.'?'':dir);
+  api('GET','/v1/files?path='+encodeURIComponent(dir)).then(function(j){var f=$('files');clear(f);
+    if(dir!=='.')f.appendChild(h('div',{'class':'item'},[h('span',{text:'..'}),h('button',{text:'Up',on:{click:function(){var a=dir.split('/');a.pop();loadFiles(a.join('/')||'.');}}})]));
+    var it=j.items||[];if(!it.length&&dir==='.')f.appendChild(h('p',{'class':'mut',text:'Empty. Files she writes will show here.'}));
+    it.forEach(function(x){var full=dir==='.'?x.name:dir+'/'+x.name;f.appendChild(h('div',{'class':'item'},[h('div',{'class':'t',text:x.name+(x.dir?'/':'')}),h('div',{'class':'row'},[h('span',{'class':'mut',text:x.dir?'':x.size+' B'}),h('button',{text:x.dir?'Open':'View',on:{click:function(){x.dir?loadFiles(full):viewFile(full);}}})])]));});
+  }).catch(function(e){$('files').textContent=e.message;});
+}
+function viewFile(p){api('GET','/v1/files/read?path='+encodeURIComponent(p)).then(function(j){var v=$('fv');v.textContent=j.text;v.classList.remove('hidden');}).catch(function(e){$('fv').textContent=e.message;$('fv').classList.remove('hidden');});}
+document.querySelectorAll('[data-m]').forEach(function(b){b.addEventListener('click',function(){api('POST','/v1/autonomy',{minutes:+b.dataset.m}).then(refresh);});});
+$('goals').addEventListener('input',function(){this.dataset.dirty='1';});
+$('gs').addEventListener('click',function(){api('POST','/v1/goals',{goals:$('goals').value}).then(function(){$('goals').dataset.dirty='';$('gm').textContent='Saved.';refresh();}).catch(function(e){$('gm').textContent=e.message;});});
+$('cf').addEventListener('submit',function(ev){ev.preventDefault();var t=$('ci').value.trim();if(!t)return;$('ci').value='';$('ce').textContent='';$('cb').disabled=true;$('cb').textContent='...';
+  var ch=$('chat');ch.appendChild(h('div',{'class':'msg user',text:t}));ch.scrollTop=ch.scrollHeight;
+  api('POST','/v1/chat',{text:t}).then(function(){refresh();}).catch(function(e){$('ce').textContent=e.message;}).then(function(){$('cb').disabled=false;$('cb').textContent='Send';});});
+$('tf').addEventListener('submit',function(ev){ev.preventDefault();$('te').textContent='';var p=$('tp').value.trim(),w=$('tw').value;if(!p)return;if(!w){$('te').textContent='Pick a date and time.';return;}
+  api('POST','/v1/tasks',{prompt:p,at:new Date(w).getTime(),repeat:$('tr').value,deliver:'telegram'}).then(function(){$('tp').value='';refresh();}).catch(function(e){$('te').textContent=e.message;});});
+var timer=null;
+function refresh(){return api('GET','/v1/dash').then(render).catch(function(){});}
+function start(){$('login').classList.add('hidden');$('app').classList.remove('hidden');refresh();loadNotes();loadFiles('.');
+  if(timer)clearInterval(timer);var n=0;timer=setInterval(function(){if(document.hidden)return;refresh();if(++n%3===0){loadNotes();}},4000);}
+if(tok)start();else showLogin('');
+})();
+</script>
+</body>
+</html>

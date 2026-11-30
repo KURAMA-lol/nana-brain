@@ -63,3 +63,10 @@ Header on every call except the dashboard page: `Authorization: Bearer <BRAIN_TO
 - `GET /v1/files?path=`, `GET /v1/files/read?path=`
 - `PUT /v1/providers` (`{"providers":[...]}`), `GET|DELETE /v1/providers`
 - `GET /v1/tasks/due`, `POST /v1/tasks/<id>/done` (store-only mode, used by older app versions)
+
+
+## Composio CLI, Telegram Bot API and full allowance
+
+- Composio now runs through its command line tool, no REST key. Nana installs it herself (`composio_install`), then logs in with `composio_cli args='login --no-wait'` (she sends you the link). For unattended use set `COMPOSIO_USER_API_KEY` in the environment. She learns the commands from `--help`; none are hard-coded.
+- `telegram_api` calls any Bot API method. She reads https://core.telegram.org/bots/api herself to find methods. `getUpdates`, webhook methods, `logOut` and `close` are blocked because they would break her own connection.
+- `/freedom on|off` (default on): with it on she uses tools without Allow / Deny cards. Still blocked: the server data file, paths outside the workspace, non-public web addresses. Acting on her own without being asked still needs `/autonomy on`.

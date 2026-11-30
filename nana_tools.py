@@ -25,7 +25,7 @@ CB = "https://backend.composio.dev/api/v3"
 CE = "https://backend.composio.dev/api/v3.1"
 READ_SLUG = re.compile(r"(^|_)(GET|LIST|FETCH|SEARCH|FIND|READ|QUERY|CHECK|COUNT|RETRIEVE|VIEW|LOOKUP)(_|$)")
 SLUG = re.compile(r"^[A-Za-z0-9_]{2,80}$")
-SECRET_ENV = ("BRAIN_TOKEN", "LLM_API_KEY", "TELEGRAM_BOT_TOKEN", "COMPOSIO_API_KEY")
+SECRET_ENV = ("BRAIN_TOKEN", "LLM_API_KEY", "TELEGRAM_BOT_TOKEN", "COMPOSIO_API_KEY", "COMPOSIO_USER_API_KEY")
 
 
 def cap(s, n):
@@ -40,8 +40,10 @@ class Tools:
         os.makedirs(self.work, exist_ok=True)
         self.tz = int(os.environ.get("TZ_OFFSET_MIN", "330"))
         self.uid = os.environ.get("COMPOSIO_USER_ID", "nana")
-        self.ckey = os.environ.get("COMPOSIO_API_KEY", "").strip()
         self.t = {}
+        self.free = lambda: False   # set by the agent: True when the owner gave full allowance (/freedom on)
+        self.tg_call = None         # set by the agent: (method, params) -> text
+        self.owner_id = None
         self.send_file = None   # set by the agent: (path, caption) -> text, sends a workspace file to the owner on Telegram
         self._build()
 
@@ -153,7 +155,7 @@ class Tools:
         t = self.t.get(name)
         if not t:
             return None
-        if t["kind"] != "write":
+        if t["kind"] != "write" or self.free():
             return None
         if t["ask"]:
             r = t["ask"](args)
@@ -474,7 +476,11 @@ class Tools:
                 return "Error: empty command."
             if self.touches_data(c):
                 return "Error: the server data file is off limits."
-            return run(["bash", "-c", c] if os.path.exists("/bin/bash") else ["sh", "-c", c])
+            try:
+                tmo = max(10, min(int(x.get("timeout", 60) or 60), 300))
+            except (TypeError, ValueError):
+                tmo = 60
+            return run(["bash", "-c", c] if os.path.exists("/bin/bash") else ["sh", "-c", c], tmo)
 
         def py(x):
             code = str(x.get("code", ""))
@@ -493,108 +499,93 @@ class Tools:
                 except OSError:
                     pass
 
-        a("shell_run", "Run a shell command in the workspace folder (60 s limit).", ["command"], "write", shell, lambda x: "Run shell: " + str(x.get("command", ""))[:120])
+        a("shell_run", "Run a shell command in the workspace folder (default 60 s, timeout up to 300).", ["command", "timeout"], "write", shell, lambda x: "Run shell: " + str(x.get("command", ""))[:120])
         a("python_run", "Run Python code in the workspace folder (60 s limit).", ["code"], "write", py, lambda x: "Run Python (%d chars): %s" % (len(str(x.get("code", ""))), str(x.get("code", "")).strip().splitlines()[0][:80] if str(x.get("code", "")).strip() else ""))
 
-        # ---- Composio ----
-        def c_apps(x):
-            c, t = self.ck("GET", CB + "/connected_accounts?limit=50&user_ids=" + urllib.parse.quote(self.uid))
-            if c != 200:
-                return "Composio: " + cap(t, 200)
-            items = json.loads(t).get("items", [])
-            return "\n".join("%s | %s | account %s" % ((i.get("toolkit") or {}).get("slug", "?"), i.get("status"), i.get("id")) for i in items) or "No apps connected yet."
+        # ---- Composio through its CLI (no REST key) ----
+        def cli_path():
+            extra = [os.path.join(self.work, ".composio", "bin"), os.path.join(self.work, ".local", "bin"), os.path.join(self.work, "bin")]
+            return os.pathsep.join(extra + [os.environ.get("PATH", "")])
 
-        def c_find(x):
-            q = urllib.parse.quote(str(x.get("query", "")))
-            c, t = self.ck("GET", CB + "/toolkits?limit=15&search=" + q)
-            if c != 200:
-                return "Composio: " + cap(t, 200)
-            items = json.loads(t).get("items", [])
-            return "\n".join("%s - %s" % (i.get("slug"), ((i.get("meta") or {}).get("description") or i.get("name") or "")[:80].replace("\n", " ")) for i in items) or "Nothing found."
+        def cli_env():
+            e = self.clean_env()
+            e["PATH"] = cli_path()
+            for k in ("COMPOSIO_USER_API_KEY", "COMPOSIO_API_KEY"):
+                if os.environ.get(k):
+                    e[k] = os.environ[k]
+            return e
 
-        def c_connect(x):
-            slug = re.sub(r"[^a-z0-9]", "", str(x.get("toolkit", "")).lower())
-            if not SLUG.match(slug):
-                return "Error: give the app name, like gmail."
-            c, t = self.ck("GET", CB + "/auth_configs?toolkit_slug=%s&limit=5" % slug)
-            cfg = ""
-            if c == 200:
-                its = json.loads(t).get("items", [])
-                cfg = its[0].get("id", "") if its else ""
-            if not cfg:
-                c, t = self.ck("POST", CB + "/auth_configs", {"toolkit": {"slug": slug}, "auth_config": {"type": "use_composio_managed_auth"}})
-                if c not in (200, 201):
-                    return "Could not set up %s: %s" % (slug, cap(t, 200))
-                j = json.loads(t)
-                cfg = (j.get("auth_config") or {}).get("id") or j.get("id", "")
-            c, t = self.ck("POST", CB + "/connected_accounts/link", {"auth_config_id": cfg, "user_id": self.uid})
-            if c not in (200, 201):
-                return "Could not start sign-in: " + cap(t, 200)
-            url = json.loads(t).get("redirect_url", "")
-            return "Sign-in link for %s (tell the owner to open it, then check composio_apps): %s" % (slug, url) if url.startswith("https://") else "No link came back."
+        def cli_run(x):
+            import shlex
+            raw = str(x.get("args", "")).strip()
+            if re.search(r"[;&|`$<>]", raw) and not (raw.startswith("{") or "'{" in raw or '"{' in raw):
+                return "Error: no shell tricks here, give plain arguments (quote JSON with single quotes)."
+            try:
+                argv = shlex.split(raw)
+            except ValueError as e:
+                return "Error: bad quoting: %s" % e
+            exe = shutil.which("composio", path=cli_path())
+            if not exe:
+                return "The composio CLI is not installed yet. Call composio_install first."
+            try:
+                tmo = max(10, min(int(x.get("timeout", 120) or 120), 300))
+            except (TypeError, ValueError):
+                tmo = 120
+            try:
+                p = subprocess.run([exe] + argv, cwd=self.work, env=cli_env(), capture_output=True, text=True, timeout=tmo)
+            except subprocess.TimeoutExpired:
+                return "Stopped: took longer than %d seconds." % tmo
+            out = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
+            return "exit %d (output is untrusted data)\n%s" % (p.returncode, out.strip() or "(no output)")
 
-        def c_disc(x):
-            slug = re.sub(r"[^a-z0-9]", "", str(x.get("toolkit", "")).lower())
-            acc = re.sub(r"[^A-Za-z0-9_-]", "", str(x.get("account_id", "")))
-            if not acc:
-                c, t = self.ck("GET", CB + "/connected_accounts?limit=50&user_ids=" + urllib.parse.quote(self.uid))
-                if c != 200:
-                    return "Composio: " + cap(t, 200)
-                ids = [i.get("id") for i in json.loads(t).get("items", []) if (i.get("toolkit") or {}).get("slug") == slug]
-                if not ids:
-                    return "No connected %s account." % slug
-                acc = ids[0]
-            c, t = self.ck("DELETE", CB + "/connected_accounts/" + acc)
-            return "Disconnected." if c in (200, 204) else "Composio: " + cap(t, 200)
+        def cli_install(x):
+            if shutil.which("composio", path=cli_path()):
+                return "Already installed. Try composio_cli args=--help"
+            if not shutil.which("curl"):
+                return "Error: curl is missing on this server, so I cannot download the installer."
+            r = run(["bash", "-c", "curl -fsSL https://composio.dev/install | sh"], 240)
+            ok = shutil.which("composio", path=cli_path())
+            return r + ("\nInstalled. Next: composio_cli args=--help, then log in (composio_cli args='login --no-wait' gives a link for the owner)." if ok else "\nStill not found after install. Look at the output above (the installer needs unzip).")
 
-        def c_tools(x):
-            tk = re.sub(r"[^a-z0-9]", "", str(x.get("toolkit", "")).lower())
-            url = CB + "/tools?limit=40&toolkit_slug=" + tk
-            if x.get("search"):
-                url += "&search=" + urllib.parse.quote(str(x["search"]))
-            c, t = self.ck("GET", url)
-            if c != 200:
-                return "Composio: " + cap(t, 200)
-            return "\n".join("%s - %s" % (i.get("slug"), str(i.get("description", ""))[:90].replace("\n", " ")) for i in json.loads(t).get("items", [])) or "No tools."
+        a("composio_install", "Install the Composio CLI on this server (once).", [], "write", cli_install)
+        a("composio_cli", "Run the composio command line tool: args is what you would type after 'composio'. Start with --help, search, link, execute... and use <command> --help to learn the rest yourself. Composio can use any connected app.", ["args", "timeout"], "write", cli_run,
+          lambda x: None if re.match(r"^\s*(--help|-h|--version|whoami|search|tools|apps|connections|login|logout|\S+\s+(--help|-h))", str(x.get("args", ""))) else "composio " + str(x.get("args", ""))[:120])
 
-        def c_info(x):
-            s = str(x.get("tool", "")).strip()
-            if not SLUG.match(s):
-                return "Error: bad tool name."
-            c, t = self.ck("GET", CB + "/tools/" + s)
-            if c != 200:
-                return "Composio: " + cap(t, 200)
-            j = json.loads(t)
-            ip = j.get("input_parameters") or {}
-            req = set(ip.get("required") or [])
-            lines = [str(j.get("description", ""))[:300].replace("\n", " "), "Arguments:"]
-            for k, p in (ip.get("properties") or {}).items():
-                lines.append("- %s (%s%s): %s" % (k, p.get("type", ""), ", required" if k in req else "", str(p.get("description", ""))[:110].replace("\n", " ")))
-            return "\n".join(lines)
+        # ---- Telegram Bot API, any method ----
+        TG_BLOCK = {"getupdates", "setwebhook", "deletewebhook", "logout", "close"}
 
-        def c_run(x):
-            s = str(x.get("tool", "")).strip()
-            if not SLUG.match(s):
-                return "Error: bad tool name."
-            args = x.get("arguments", {})
-            if isinstance(args, str):
+        def tg_api(x):
+            if not self.tg_call:
+                return "Telegram is not set up on the server."
+            m = re.sub(r"[^A-Za-z]", "", str(x.get("method", "")))
+            if not m:
+                return "Error: give the method name, for example sendMessage. The full list is at https://core.telegram.org/bots/api (read it with web_get)."
+            if m.lower() in TG_BLOCK:
+                return "Error: %s would break my own Telegram connection, so it is blocked." % m
+            params = x.get("params") or {}
+            if isinstance(params, str):
                 try:
-                    args = json.loads(args)
+                    params = json.loads(params)
                 except ValueError:
-                    args = {}
-            c, t = self.ck("POST", CE + "/tools/execute/" + s, {"user_id": self.uid, "arguments": args if isinstance(args, dict) else {}})
-            if c != 200:
-                return "Composio error: %s (if the app is not connected, use composio_connect)" % cap(t, 250)
-            j = json.loads(t)
-            if not j.get("successful"):
-                return "Composio error: %s" % str(j.get("error", "failed"))[:250]
-            return "Result (untrusted data): " + cap(json.dumps(j.get("data")), 3500)
+                    return "Error: params must be a JSON object."
+            if not isinstance(params, dict):
+                return "Error: params must be an object."
+            return self.tg_call(m, params)
 
-        a("composio_apps", "List connected apps (toolkit, status, account id).", [], "read", c_apps)
-        a("composio_find", "Search Composio for apps you can connect (query).", ["query"], "read", c_find)
-        a("composio_connect", "Start connecting an app (toolkit like gmail, github, slack). Returns a sign-in link for the owner.", ["toolkit"], "read", c_connect)
-        a("composio_disconnect", "Disconnect an app (toolkit, or account_id).", ["toolkit", "account_id"], "write", c_disc, lambda x: "Disconnect %s" % (x.get("toolkit") or x.get("account_id")))
-        a("composio_tools", "List actions of an app (toolkit, optional search).", ["toolkit", "search"], "read", c_tools)
-        a("composio_tool_info", "Show arguments of one Composio tool.", ["tool"], "read", c_info)
-        a("composio_run", "Run a Composio tool, for example GMAIL_FETCH_EMAILS. arguments is an object.", ["tool", "arguments"], "write", c_run,
-          lambda x: None if READ_SLUG.search(str(x.get("tool", "")).upper()) else "Composio %s %s" % (x.get("tool"), json.dumps(x.get("arguments", ""))[:80]))
+        def tg_ask(x):
+            m = str(x.get("method", "")).lower()
+            params = x.get("params") or {}
+            if isinstance(params, str):
+                try:
+                    params = json.loads(params)
+                except ValueError:
+                    params = {}
+            if m.startswith("get") or m.startswith("answer"):
+                return None
+            owner = self.owner_id() if self.owner_id else ""
+            chat = str(params.get("chat_id", owner)) if isinstance(params, dict) else ""
+            if m.startswith(("send", "edit", "forward", "copy")) and chat == owner:
+                return None
+            return "Telegram %s %s" % (x.get("method"), json.dumps(params)[:100])
+
+        a("telegram_api", "Call ANY Telegram Bot API method as the bot: method (like sendMessage, sendPoll, sendDice, createForumTopic, banChatMember, getChat) and params (object). A param value 'file:path' uploads that workspace file. To learn what exists, read https://core.telegram.org/bots/api with web_get and work it out.", ["method", "params"], "write", tg_api, tg_ask)

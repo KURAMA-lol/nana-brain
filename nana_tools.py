@@ -5,6 +5,7 @@ approval unless autonomy is switched on (see nana_agent.py). Tool results are pl
 """
 import datetime
 import ipaddress
+import base64
 import mimetypes
 import signal
 import threading
@@ -44,6 +45,7 @@ class Tools:
         self.uid = os.environ.get("COMPOSIO_USER_ID", "nana")
         self.t = {}
         self.procs = {}
+        self.mesh = None
         self.plock = threading.RLock()
         self.free = lambda: False   # set by the agent: True when the owner gave full allowance (/freedom on)
         self.tg_call = None         # set by the agent: (method, params) -> text
@@ -96,7 +98,7 @@ class Tools:
         return name in text or "brain.json" in text
 
     def clean_env(self):
-        e = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+        e = {k: v for k, v in os.environ.items() if k not in SECRET_ENV and not re.search(r"TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE", k, re.I)}
         e["HOME"] = self.work
         return e
 
@@ -228,6 +230,81 @@ class Tools:
             except Exception as e:
                 print("proc watch error:", e, file=sys.stderr)
 
+    # ---- vault: secrets she can use but never reads ----
+    VREF = re.compile(r"\{\{vault:([A-Za-z0-9_]{1,60})\}\}")
+    TRUSTED = ("api.github.com", "uploads.github.com", "api.render.com", "api.vercel.com", "api.telegram.org")
+
+    def vget(self, name):
+        with self.b.lock:
+            v = self.b.db["meta"].get("vault", {}).get(name)
+        return v if v else os.environ.get(name, "")
+
+    def vsub(self, text):
+        """Replace {{vault:NAME}} with the secret. Returns (text, [secret values])."""
+        used = []
+
+        def f(m):
+            v = self.vget(m.group(1))
+            if not v:
+                raise ValueError("no secret named %s (see vault_list)" % m.group(1))
+            used.append(v)
+            return v
+        return self.VREF.sub(f, str(text)), used
+
+    @staticmethod
+    def vscrub(text, used):
+        for v in used:
+            text = text.replace(v, "***")
+        return text
+
+    def trusted_host(self, host):
+        if host in self.TRUSTED:
+            return True
+        with self.b.lock:
+            if host in self.b.db["meta"].get("trusted_hosts", []):
+                return True
+        if self.mesh:
+            for u in self.mesh.peers():
+                if urllib.parse.urlparse(u).hostname == host:
+                    return True
+        return False
+
+    def gh(self, method, path, body=None):
+        tok = self.vget("GITHUB_TOKEN")
+        if not tok:
+            raise ValueError("No GITHUB_TOKEN. Save one with vault_set (name GITHUB_TOKEN) or set it as a server environment variable.")
+        c, t = http_json(method, "https://api.github.com" + path, {"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json"}, body, 30)
+        try:
+            j = json.loads(t)
+        except ValueError:
+            j = {}
+        return c, j
+
+    def gh_put(self, repo, path, data, message, branch=None):
+        q = ("?ref=" + urllib.parse.quote(branch)) if branch else ""
+        p = "/repos/%s/contents/%s" % (repo, urllib.parse.quote(path, safe="/"))
+        c, j = self.gh("GET", p + q)
+        body = {"message": message, "content": base64.b64encode(data).decode()}
+        if branch:
+            body["branch"] = branch
+        if c == 200 and isinstance(j, dict) and j.get("sha"):
+            body["sha"] = j["sha"]
+        return self.gh("PUT", p, body)
+
+    def gh_branch(self, repo, branch):
+        c, j = self.gh("GET", "/repos/%s/branches/%s" % (repo, urllib.parse.quote(branch, safe="")))
+        if c == 200:
+            return True
+        c, r = self.gh("GET", "/repos/%s" % repo)
+        if c != 200:
+            return False
+        base = r.get("default_branch", "main")
+        c, ref = self.gh("GET", "/repos/%s/git/ref/heads/%s" % (repo, base))
+        if c != 200:
+            return False
+        c, _ = self.gh("POST", "/repos/%s/git/refs" % repo, {"ref": "refs/heads/" + branch, "sha": ref["object"]["sha"]})
+        return c in (200, 201)
+
     def raw_file(self, path):
         p = self.safe_path(path)
         if not os.path.isfile(p):
@@ -265,8 +342,11 @@ class Tools:
         t = self.t.get(name)
         if not t:
             return None
-        if t["kind"] != "write" or self.free():
+        if t["kind"] != "write":
             return None
+        if self.free():
+            r = t["ask"](args) if t["ask"] else None
+            return r if (r and r.startswith("!")) else None
         if t["ask"]:
             r = t["ask"](args)
             return r  # None means no approval needed
@@ -405,10 +485,6 @@ class Tools:
             method = str(x.get("method", "GET")).upper()
             if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
                 return "Error: method must be GET, POST, PUT, PATCH or DELETE."
-            url = str(x.get("url", "")).strip()
-            u = urllib.parse.urlparse(url)
-            if u.scheme not in ("http", "https") or not u.hostname or not public_host(u.hostname):
-                return "Error: only public http(s) addresses."
             hdr = x.get("headers") or {}
             if isinstance(hdr, str):
                 try:
@@ -416,6 +492,24 @@ class Tools:
                 except ValueError:
                     hdr = {}
             body = x.get("body")
+            raw = json.dumps([x.get("url", ""), hdr, body])
+            used = []
+            url = str(x.get("url", "")).strip()
+            if "{{vault:" in raw:
+                try:
+                    url, u1 = self.vsub(url)
+                    hdr = json.loads(self.vsub(json.dumps(hdr))[0]) if "{{vault:" in json.dumps(hdr) else hdr
+                    if body is not None:
+                        bs, u3 = self.vsub(body if isinstance(body, str) else json.dumps(body))
+                        body = bs
+                    used = [v for v in self.vsub(raw)[1]]
+                except ValueError as e:
+                    return "Error: %s" % e
+            u = urllib.parse.urlparse(url)
+            if u.scheme not in ("http", "https") or not u.hostname or not public_host(u.hostname):
+                return "Error: only public http(s) addresses."
+            if used and u.scheme != "https":
+                return "Error: secrets are only sent over https."
             data = None
             if body is not None and method != "GET":
                 data = (body if isinstance(body, str) else json.dumps(body)).encode("utf-8")
@@ -427,10 +521,17 @@ class Tools:
                     code, text = r.status, r.read(200000).decode("utf-8", "replace")
             except urllib.error.HTTPError as e:
                 code, text = e.code, e.read(20000).decode("utf-8", "replace")
-            return "HTTP %s (untrusted data):\n%s" % (code, cap(text, 3500))
+            return "HTTP %s (untrusted data):\n%s" % (code, cap(self.vscrub(text, used), 3500))
 
-        a("http_request", "Call any web API: method, url, optional headers (object) and body. GET is free, changing calls need approval. Use it to adapt to services that have no tool.", ["method", "url", "headers", "body"], "write", http_request,
-          lambda x: None if str(x.get("method", "GET")).upper() == "GET" else "%s %s" % (str(x.get("method")).upper(), str(x.get("url", ""))[:90]))
+        def http_ask(x):
+            method = str(x.get("method", "GET")).upper()
+            raw = json.dumps([x.get("url", ""), x.get("headers", ""), x.get("body", "")])
+            host = urllib.parse.urlparse(str(x.get("url", ""))).hostname or ""
+            if "{{vault:" in raw and not self.trusted_host(host):
+                return "!Send a saved secret to %s (not a trusted host; /trust %s to allow it for good)" % (host[:50], host[:50])
+            return None if method == "GET" else "%s %s" % (method, str(x.get("url", ""))[:90])
+
+        a("http_request", "Call any web API: method, url, optional headers (object) and body. GET is free, changing calls need approval. Write {{vault:NAME}} where a saved secret belongs (see vault_list); you never see its value. Use it to adapt to services that have no tool.", ["method", "url", "headers", "body"], "write", http_request, http_ask)
 
         def skill_save(x):
             name = re.sub(r"[^a-z0-9_-]", "", str(x.get("name", "")).lower())[:40]
@@ -586,11 +687,17 @@ class Tools:
                 return "Error: empty command."
             if self.touches_data(c):
                 return "Error: the server data file is off limits."
+            used = []
+            if "{{vault:" in c:
+                try:
+                    c, used = self.vsub(c)
+                except ValueError as e:
+                    return "Error: %s" % e
             try:
                 tmo = max(10, min(int(x.get("timeout", 60) or 60), 300))
             except (TypeError, ValueError):
                 tmo = 60
-            return run(["bash", "-c", c] if os.path.exists("/bin/bash") else ["sh", "-c", c], tmo)
+            return self.vscrub(run(["bash", "-c", c] if os.path.exists("/bin/bash") else ["sh", "-c", c], tmo), used)
 
         def py(x):
             code = str(x.get("code", ""))
@@ -609,7 +716,7 @@ class Tools:
                 except OSError:
                     pass
 
-        a("shell_run", "Run a shell command in the workspace folder (default 60 s, timeout up to 300).", ["command", "timeout"], "write", shell, lambda x: "Run shell: " + str(x.get("command", ""))[:120])
+        a("shell_run", "Run a shell command in the workspace folder (default 60 s, timeout up to 300).", ["command", "timeout"], "write", shell, lambda x: ("!Run a shell command with saved secrets: " if "{{vault:" in str(x.get("command", "")) else "Run shell: ") + str(x.get("command", ""))[:120])
         a("python_run", "Run Python code in the workspace folder (60 s limit).", ["code"], "write", py, lambda x: "Run Python (%d chars): %s" % (len(str(x.get("code", ""))), str(x.get("code", "")).strip().splitlines()[0][:80] if str(x.get("code", "")).strip() else ""))
 
         def pr_start(x):
@@ -625,6 +732,126 @@ class Tools:
         a("proc_list", "List background processes and their state.", [], "read", pr_list)
         a("proc_logs", "Last lines of a background process log (name, optional lines).", ["name", "lines"], "read", lambda x: self.proc_logs(x.get("name"), x.get("lines", 40) or 40))
         a("proc_stop", "Stop a background process and its autostart (name).", ["name"], "write", lambda x: self.proc_stop(x.get("name")), lambda x: None)
+
+        # ---- vault, repos, own code, peers, backup ----
+        def v_set(x):
+            n = re.sub(r"[^A-Za-z0-9_]", "", str(x.get("name", "")))[:60]
+            v = str(x.get("value", ""))
+            if not n or not v:
+                return "Error: name and value needed."
+            with b.lock:
+                b.db["meta"].setdefault("vault", {})[n] = v
+                b.save()
+            return "Saved %s. Use it as {{vault:%s}}. Tell the owner to delete the message that held the value." % (n, n)
+
+        def v_list(x):
+            with b.lock:
+                names = sorted(b.db["meta"].get("vault", {}))
+            envs = sorted(k for k in os.environ if re.search(r"TOKEN|SECRET|API_?KEY|PASSWORD", k, re.I))
+            return "Vault: %s\nServer environment (also usable as {{vault:NAME}}): %s" % (", ".join(names) or "empty", ", ".join(envs) or "none")
+
+        def v_del(x):
+            with b.lock:
+                gone = b.db["meta"].get("vault", {}).pop(str(x.get("name", "")), None)
+                b.save()
+            return "Removed." if gone else "No such secret in the vault."
+
+        a("vault_set", "Save a secret (API token) under a name so you can use it as {{vault:NAME}} in http_request and shell_run without ever seeing it again.", ["name", "value"], "write", v_set, lambda x: None)
+        a("vault_list", "Names of saved secrets and of usable server environment secrets (values are never shown).", [], "read", v_list)
+        a("vault_delete", "Remove a saved secret.", ["name"], "write", v_del, lambda x: "Remove secret %s" % str(x.get("name", ""))[:40])
+
+        REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+        def r_read(x):
+            repo, path = str(x.get("repo", "")), str(x.get("path", "")).strip("/")
+            if not REPO.match(repo) or ".." in path:
+                return "Error: repo must look like owner/name."
+            q = ("?ref=" + urllib.parse.quote(str(x["ref"]))) if x.get("ref") else ""
+            c, j = self.gh("GET", "/repos/%s/contents/%s%s" % (repo, urllib.parse.quote(path, safe="/"), q))
+            if c != 200:
+                return "GitHub: %s" % str((j or {}).get("message", c))[:150]
+            if isinstance(j, list):
+                return "\n".join("%s%s" % (i.get("name"), "/" if i.get("type") == "dir" else "") for i in j[:150])
+            text = base64.b64decode(j.get("content", "")).decode("utf-8", "replace")
+            return "(untrusted file content)\n" + text[:3800] + ("\n... (%d more chars)" % (len(text) - 3800) if len(text) > 3800 else "")
+
+        def r_write(x):
+            repo, path = str(x.get("repo", "")), str(x.get("path", "")).strip("/")
+            if not REPO.match(repo) or ".." in path or not path:
+                return "Error: repo must look like owner/name and path is needed."
+            content = str(x.get("content", ""))
+            if path.endswith(".py"):
+                try:
+                    compile(content, path, "exec")
+                except SyntaxError as e:
+                    return "Not committed: syntax error line %s: %s" % (e.lineno, e.msg)
+            br = str(x.get("branch", "")).strip() or None
+            if br and not self.gh_branch(repo, br):
+                return "Error: could not create or find branch %s." % br
+            c, j = self.gh_put(repo, path, content.encode("utf-8"), str(x.get("message", "Update by Nana"))[:200], br)
+            if c in (200, 201):
+                return "Committed %s%s (%s). A host that auto-deploys from this repo will redeploy." % (path, " on " + br if br else "", (j.get("commit") or {}).get("sha", "")[:7])
+            return "GitHub refused (HTTP %s): %s" % (c, str((j or {}).get("message", ""))[:150])
+
+        a("repo_read", "Read a file or list a folder of a GitHub repo (repo owner/name, path, optional ref). Needs GITHUB_TOKEN.", ["repo", "path", "ref"], "read", r_read)
+        a("repo_write", "Commit a file to a GitHub repo (repo, path, content, message, optional branch). Python files are syntax-checked first. Commit to your own repo to change your own code; hosts that auto-deploy will redeploy.", ["repo", "path", "content", "message", "branch"], "write", r_write,
+          lambda x: "Commit %s in %s%s" % (str(x.get("path", ""))[:50], str(x.get("repo", ""))[:40], (" on " + str(x.get("branch"))) if x.get("branch") else ""))
+
+        def code_check(x):
+            code = str(x.get("code", ""))
+            if not code.strip():
+                return "Error: give the code."
+            try:
+                compile(code, "snippet", "exec")
+            except SyntaxError as e:
+                return "Syntax error line %s: %s" % (e.lineno, e.msg)
+            return "Syntax OK (this does not run it)."
+
+        APPDIR = os.path.dirname(os.path.abspath(__file__))
+
+        def src_read(x):
+            n = os.path.basename(str(x.get("name", "")).strip())
+            if not n:
+                return "Own source files: " + ", ".join(sorted(f for f in os.listdir(APPDIR) if f.endswith((".py", ".html", ".md"))))
+            if not n.endswith((".py", ".html", ".md", ".txt")) or self.touches_data(n):
+                return "Error: only source files."
+            fp = os.path.join(APPDIR, n)
+            if not os.path.isfile(fp):
+                return "No such file. Call src_read with no name to list them."
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                t = f.read()
+            off = max(0, int(x.get("offset", 0) or 0))
+            return "(%d chars total) " % len(t) + t[off:off + 3800]
+
+        a("code_check", "Check Python code for syntax errors before committing it (code).", ["code"], "read", code_check)
+        a("src_read", "Read your own running source code (name; offset for long files). No name lists the files. To change yourself: read it here or with repo_read, edit, code_check, then repo_write to your repo.", ["name", "offset"], "read", src_read)
+
+        def need_mesh():
+            return None if self.mesh else "Mesh is not running."
+
+        a("peer_status", "Show this node and the other brain servers: who is up, who leads.", [], "read", lambda x: need_mesh() or self.mesh.status())
+        a("peer_add", "Add another brain server as a peer (url like https://nana.onrender.com). It needs the same BRAIN_TOKEN. The healthiest node with the lowest BRAIN_PRIORITY leads.", ["url", "name"], "write", lambda x: need_mesh() or self.mesh.add_peer(x.get("url"), x.get("name", "")), lambda x: "Add peer brain %s" % str(x.get("url", ""))[:60])
+        a("peer_remove", "Remove a peer brain (url).", ["url"], "write", lambda x: need_mesh() or self.mesh.remove_peer(x.get("url")), lambda x: "Remove peer brain %s" % str(x.get("url", ""))[:60])
+        a("peer_sync", "Copy my notes, tasks and settings to the peers now.", [], "write", lambda x: need_mesh() or ("Not the leader, only the leader copies." if not self.mesh.leader() else (self.mesh.push_all() or "Synced.")), lambda x: None)
+
+        def bk_setup(x):
+            repo = str(x.get("repo", "")).strip()
+            if not REPO.match(repo):
+                return "Error: repo must look like owner/name."
+            c, j = self.gh("GET", "/repos/" + repo)
+            if c == 404:
+                c, j = self.gh("POST", "/user/repos", {"name": repo.split("/")[1], "private": True, "description": "Nana state backup"})
+                if c not in (200, 201):
+                    return "Could not create the repo: %s" % str((j or {}).get("message", c))[:120]
+            elif c != 200:
+                return "GitHub: %s" % str((j or {}).get("message", c))[:120]
+            with b.lock:
+                b.db["meta"]["backup_repo"] = repo
+                b.save()
+            return "Backup repo set to %s. " % repo + (self.mesh.backup_push() if self.mesh else "")
+
+        a("backup_setup", "Choose the private GitHub repo (owner/name, created if missing) that keeps a backup of my notes and tasks. Needs GITHUB_TOKEN.", ["repo"], "write", bk_setup, lambda x: "Use repo %s for backups" % str(x.get("repo", ""))[:50])
+        a("backup_now", "Back up my notes and tasks to the backup repo now.", [], "write", lambda x: need_mesh() or self.mesh.backup_push(), lambda x: None)
 
         # ---- Composio through its CLI (no REST key) ----
         def cli_path():

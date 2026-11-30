@@ -137,7 +137,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         if parts == ["v1", "ping"]:
-            return self.send(200, {"ok": True, "name": "nana-brain", "time": now_ms(), "agent": bool(AGENT and AGENT.active()), "telegram": bool(AGENT and AGENT.active() and AGENT.telegram_on)})
+            return self.send(200, {"ok": True, "name": "nana-brain", "time": now_ms(), "agent": bool(AGENT and AGENT.active()), "telegram": bool(AGENT and AGENT.active() and AGENT.telegram_on), **(AGENT.mesh.info() if AGENT else {"leader": True})})
         if parts == ["v1", "kv"]:
             prefix = (q.get("prefix") or [""])[0]
             with lock:
@@ -178,6 +178,10 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"items": AGENT.tools.listing((q.get("path") or ["."])[0])})
             except Exception as e:
                 return self.send(400, {"error": str(e)[:150]})
+        if parts == ["v1", "export"] and self.need_agent():
+            return self.send(200, AGENT.mesh.snapshot(False))
+        if parts == ["v1", "mesh"] and self.need_agent():
+            return self.send(200, {"status": AGENT.mesh.status(), "leader": AGENT.mesh.leader()})
         if parts == ["v1", "procs"] and self.need_agent():
             return self.send(200, {"items": AGENT.tools.proc_rows()})
         if len(parts) == 4 and parts[:2] == ["v1", "procs"] and parts[3] == "logs" and self.need_agent():
@@ -256,7 +260,7 @@ class H(BaseHTTPRequestHandler):
         if not self.authed():
             return
         parts, q, path = self.route()
-        d = self.body(16000000 if parts == ["v1", "upload"] else None)
+        d = self.body(16000000 if parts in (["v1", "upload"], ["v1", "import"]) else None)
         if d is None:
             return self.send(400, {"error": "bad json"})
         if parts == ["v1", "tasks"]:
@@ -311,6 +315,9 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": AGENT.resolve(parts[2], bool(d.get("ok")))})
         if len(parts) == 4 and parts[:2] == ["v1", "procs"] and parts[3] == "stop" and self.need_agent():
             return self.send(200, {"result": AGENT.tools.proc_stop(parts[2])})
+        if parts == ["v1", "import"] and self.need_agent():
+            ok = AGENT.mesh.accept(d)
+            return self.send(200 if ok else 409, {"ok": ok})
         if parts == ["v1", "upload"] and self.need_agent():
             try:
                 name = re.sub(r"[^A-Za-z0-9._-]", "_", str(d.get("name", "")))[:80]
@@ -323,6 +330,9 @@ class H(BaseHTTPRequestHandler):
             text = str(d.get("text", "")).strip()[:4000]
             if not text:
                 return self.send(400, {"error": "text required"})
+            if not AGENT.mesh.leader():
+                lead = [u for u, h in AGENT.mesh.health.items() if h.get("ok") and h["info"].get("leader")]
+                return self.send(409, {"error": "this node is not the active brain", "leader": lead[0] if lead else ""})
             AGENT.log("chat", "dashboard: " + text[:100])
             try:
                 return self.send(200, {"reply": AGENT.respond(text, "dashboard")})

@@ -15,6 +15,7 @@ import time
 import uuid
 
 from nana_llm import LLM, LLMError, http_json
+from nana_mesh import Mesh
 from nana_tools import Tools
 
 NEEDS = re.compile(
@@ -168,6 +169,8 @@ class Brain:
         self.plock = threading.Lock()
         self.started = time.time()
         self.ctx = threading.local()
+        self.mesh = Mesh(b, self)
+        tools.mesh = self.mesh
         tools.free = lambda: self.meta().get("freedom", "on") != "off"
         if tg is not None:
             tools.send_file = self.owner_file
@@ -224,7 +227,10 @@ class Brain:
                 "Do only what the owner asked or what their tasks and goals say. "
                 "Never say you did, saved, set or will do something unless you called the tool for it in this conversation (a reminder or later job needs task_add). "
                 "ADAPT: nothing is pre-programmed for you, you find out. Learn a command with --help, read docs with web_get (Telegram Bot API: https://core.telegram.org/bots/api), try, read the error, adjust. Use shell, code, http_request, telegram_api and the composio CLI (composio_install once, then composio_cli) together. When a procedure works, save it with skill_save. "
-                "Be honest about limits: you live on the server, the phone itself is only reachable by the Nana app.\n\n" + self.where_line() + self.skills_line())
+                "Be honest about limits: you live on the server, the phone itself is only reachable by the Nana app. "
+                "YOUR BODY: you can run on several servers at once (peers); the healthiest one with the lowest priority leads and the others copy its state. Check them with peer_status, add one with peer_add, keep a backup with backup_setup. "
+                "To manage a hosting service or change your own code: use secrets with {{vault:NAME}} (vault_list), read the service docs with web_get, call its API with http_request, and edit your own repo with repo_read/code_check/repo_write (read your running code with src_read). "
+                "You can only act inside accounts and with tokens the owner gave you; creating new accounts, paying, or anything you cannot reach, you say plainly. Before changing your own code or moving yourself, say the plan in one line, and keep the old version recoverable.\n\n" + self.where_line() + self.skills_line())
 
     def full_system(self):
         return (self.base_system() + "\n\nTOOLS (server workspace: files, code, notes, tasks, web, any web API, any Telegram Bot API method, apps through the Composio CLI):\n" + self.tools.doc() +
@@ -256,8 +262,8 @@ class Brain:
             del l[:-150]
             self.b.save()
 
-    def approve(self, desc):
-        if self.autonomy_on():
+    def approve(self, desc, hard=False):
+        if self.autonomy_on() and not hard:
             self.log("auto", desc)
             return True
         aid = uuid.uuid4().hex[:6]
@@ -329,7 +335,7 @@ class Brain:
             name, args = call
             self.log("tool", "%s %s" % (name, json.dumps(args)[:140]))
             ask = self.tools.needs_approval(name, args)
-            if ask is not None and not self.approve(ask):
+            if ask is not None and not self.approve(ask.lstrip("!"), ask.startswith("!")):
                 res = "Denied: the owner did not allow this (or did not answer in time)."
             else:
                 res = self.tools.call(name, args)
@@ -365,7 +371,7 @@ class Brain:
             return self.loop([("user", prompt)])
 
     # ---- commands ----
-    HELP = ("Commands: /status, /autonomy on 2h | off, /goals <text> (or clear), /freedom on | off, /tasks, /forget, /help.\n"
+    HELP = ("Commands: /status, /autonomy on 2h | off, /goals <text> (or clear), /freedom on | off, /peers, /trust <host>, /tasks, /forget, /help.\n"
             "Autonomy off: anything that changes something asks you with Allow / Deny. Autonomy on: I act on my own until it runs out, and follow your goals.")
 
     def parse_dur(self, s):
@@ -405,6 +411,18 @@ class Brain:
             on = len(parts) < 2 or parts[1].lower() != "off"
             self.set_meta("freedom", "on" if on else "off")
             return "Full allowance ON: I use my tools without asking each time (the server data file stays off limits)." if on else "Full allowance off: changes ask you with Allow / Deny again."
+        if cmd == "/trust":
+            if len(parts) < 2:
+                return "Trusted hosts: " + (", ".join(self.meta().get("trusted_hosts", [])) or "none (built in: GitHub, Render, Vercel, Telegram APIs)")
+            h = parts[1].lower().strip()
+            with self.b.lock:
+                l = self.meta().setdefault("trusted_hosts", [])
+                if h not in l:
+                    l.append(h)
+                self.b.save()
+            return "%s is trusted: I may send saved secrets there without asking." % h
+        if cmd == "/peers":
+            return self.mesh.status()
         if cmd == "/forget":
             self.set_meta("chat", [])
             return "Chat memory cleared. Notes stay."
@@ -473,6 +491,9 @@ class Brain:
         tg = self.tg
         backoff = 0
         while True:
+            if not self.mesh.leader():
+                time.sleep(5)
+                continue
             off = int(self.meta().get("tg_offset", 0))
             ok, j = tg.api("getUpdates", {"timeout": 25, "offset": off, "allowed_updates": ["message", "callback_query"]}, 40)
             if not ok:
@@ -507,7 +528,7 @@ class Brain:
         b = self.b
         while True:
             time.sleep(15)
-            if not self.llm.ready:
+            if not self.llm.ready or not self.mesh.leader():
                 continue
             try:
                 now = b.now_ms()
@@ -558,7 +579,7 @@ class Brain:
             time.sleep(30)
             try:
                 goals = self.meta().get("goals", "")
-                if not (goals and self.autonomy_on() and self.llm.ready):
+                if not (goals and self.autonomy_on() and self.llm.ready and self.mesh.leader()):
                     continue
                 if self.b.now_ms() - self.meta().get("hb_last", 0) < every * 60000:
                     continue
@@ -578,7 +599,7 @@ def start(b):
     tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     tg = TG(tok, b) if tok else None
     brain = Brain(b, llm, tools, tg)
-    ths = [brain.tasks_loop, brain.heartbeat, tools.proc_watch, tools.proc_resume]
+    ths = [brain.tasks_loop, brain.heartbeat, tools.proc_watch, tools.proc_resume, brain.mesh.run]
     if tg:
         ths += [brain.tg_loop, brain.worker]
     for fn in ths:

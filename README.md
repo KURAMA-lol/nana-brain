@@ -70,3 +70,7 @@ Header on every call except the dashboard page: `Authorization: Bearer <BRAIN_TO
 - Composio now runs through its command line tool, no REST key. Nana installs it herself (`composio_install`), then logs in with `composio_cli args='login --no-wait'` (she sends you the link). For unattended use set `COMPOSIO_USER_API_KEY` in the environment. She learns the commands from `--help`; none are hard-coded.
 - `telegram_api` calls any Bot API method. She reads https://core.telegram.org/bots/api herself to find methods. `getUpdates`, webhook methods, `logOut` and `close` are blocked because they would break her own connection.
 - `/freedom on|off` (default on): with it on she uses tools without Allow / Deny cards. Still blocked: the server data file, paths outside the workspace, non-public web addresses. Acting on her own without being asked still needs `/autonomy on`.
+
+## Background processes
+
+Nana can keep things running on the server: `proc_start name command` (a bot, a web service, a long script), `proc_list`, `proc_logs`, `proc_stop`. Crashed ones restart (up to 5 times with a growing wait), and anything set to autostart comes back after a server restart. Logs live in `workspace/.procs/`. At most 6 run at once, with a clean environment (no provider keys or tokens). Only the server's one public port is reachable from outside. The dashboard has a Background processes card with Logs and Stop.

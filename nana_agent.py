@@ -578,7 +578,7 @@ def start(b):
     tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     tg = TG(tok, b) if tok else None
     brain = Brain(b, llm, tools, tg)
-    ths = [brain.tasks_loop, brain.heartbeat]
+    ths = [brain.tasks_loop, brain.heartbeat, tools.proc_watch, tools.proc_resume]
     if tg:
         ths += [brain.tg_loop, brain.worker]
     for fn in ths:

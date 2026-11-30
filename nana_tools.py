@@ -6,6 +6,8 @@ approval unless autonomy is switched on (see nana_agent.py). Tool results are pl
 import datetime
 import ipaddress
 import mimetypes
+import signal
+import threading
 import shutil
 import json
 import os
@@ -41,6 +43,8 @@ class Tools:
         self.tz = int(os.environ.get("TZ_OFFSET_MIN", "330"))
         self.uid = os.environ.get("COMPOSIO_USER_ID", "nana")
         self.t = {}
+        self.procs = {}
+        self.plock = threading.RLock()
         self.free = lambda: False   # set by the agent: True when the owner gave full allowance (/freedom on)
         self.tg_call = None         # set by the agent: (method, params) -> text
         self.owner_id = None
@@ -117,6 +121,112 @@ class Tools:
             raise ValueError("not a file")
         with open(p, "r", encoding="utf-8", errors="replace") as f:
             return f.read(40000)
+
+    # ---- background processes (bots, servers, long scripts) ----
+    def proc_dir(self):
+        d = os.path.join(self.work, ".procs")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def proc_start(self, name, cmd, auto=True):
+        name = re.sub(r"[^a-z0-9_-]", "", str(name).lower())[:30]
+        if not name:
+            return "Error: give the process a short name (letters, digits, - _)."
+        if not str(cmd).strip():
+            return "Error: empty command."
+        if self.touches_data(cmd):
+            return "Error: the server data file is off limits."
+        with self.plock:
+            cur = self.procs.get(name)
+            if cur and cur["p"] and cur["p"].poll() is None:
+                return "%s is already running (pid %d). Stop it first." % (name, cur["p"].pid)
+            if sum(1 for v in self.procs.values() if v["p"] and v["p"].poll() is None) >= 6:
+                return "Error: 6 processes are already running. Stop one first."
+            log = os.path.join(self.proc_dir(), name + ".log")
+            if os.path.exists(log) and os.path.getsize(log) > 1000000:
+                os.replace(log, log + ".old")
+            lf = open(log, "ab")
+            p = subprocess.Popen(["bash", "-c", cmd] if os.path.exists("/bin/bash") else ["sh", "-c", cmd], cwd=self.work, env=self.clean_env(),
+                                 stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+            lf.close()
+            self.procs[name] = {"p": p, "cmd": cmd, "auto": bool(auto), "started": time.time(), "restarts": cur["restarts"] if cur else 0, "code": None}
+        with self.b.lock:
+            self.b.db["meta"].setdefault("procs", {})[name] = {"cmd": cmd, "auto": bool(auto)}
+            self.b.save()
+        return "Started %s (pid %d). Check it with proc_logs name=%s." % (name, p.pid, name)
+
+    def proc_stop(self, name):
+        name = re.sub(r"[^a-z0-9_-]", "", str(name).lower())
+        cur = None
+        with self.plock:
+            cur = self.procs.get(name)
+            if cur:
+                cur["auto"] = False
+                if cur["p"] and cur["p"].poll() is None:
+                    try:
+                        os.killpg(cur["p"].pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+        with self.b.lock:
+            known = self.b.db["meta"].get("procs", {}).pop(name, None)
+            self.b.save()
+        return "Stopped %s." % name if (cur or known) else "No process named %s." % name
+
+    def proc_rows(self):
+        out = []
+        with self.plock:
+            for n, v in sorted(self.procs.items()):
+                p = v["p"]
+                run = p is not None and p.poll() is None
+                out.append({"name": n, "cmd": v["cmd"][:200], "running": run, "pid": p.pid if run else 0, "code": None if run else (p.returncode if p else None),
+                            "up": int(time.time() - v["started"]) if run else 0, "restarts": v["restarts"], "auto": v["auto"]})
+        return out
+
+    def proc_logs(self, name, lines=40):
+        name = re.sub(r"[^a-z0-9_-]", "", str(name).lower())
+        fp = os.path.join(self.proc_dir(), name + ".log")
+        if not os.path.exists(fp):
+            return "No log for %s." % name
+        with open(fp, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8000))
+            txt = f.read().decode("utf-8", "replace")
+        try:
+            n = max(1, min(int(lines), 200))
+        except (TypeError, ValueError):
+            n = 40
+        return "\n".join(txt.splitlines()[-n:]) or "(empty log)"
+
+    def proc_resume(self):
+        """After a brain restart: start again whatever was set to autostart."""
+        with self.b.lock:
+            saved = dict(self.b.db["meta"].get("procs", {}))
+        for n, v in saved.items():
+            if v.get("auto"):
+                print("resuming process", n, file=sys.stderr)
+                self.proc_start(n, v["cmd"], True)
+
+    def proc_watch(self):
+        while True:
+            time.sleep(10)
+            try:
+                with self.plock:
+                    items = list(self.procs.items())
+                for n, v in items:
+                    p = v["p"]
+                    if p is None or p.poll() is None or not v["auto"]:
+                        continue
+                    v["code"] = p.returncode
+                    ran = time.time() - v["started"]
+                    v["restarts"] = 0 if ran > 300 else v["restarts"] + 1
+                    if v["restarts"] > 5:
+                        v["auto"] = False
+                        continue
+                    time.sleep(min(60, 5 * v["restarts"]))
+                    if v["auto"]:
+                        self.proc_start(n, v["cmd"], True)
+            except Exception as e:
+                print("proc watch error:", e, file=sys.stderr)
 
     def raw_file(self, path):
         p = self.safe_path(path)
@@ -501,6 +611,20 @@ class Tools:
 
         a("shell_run", "Run a shell command in the workspace folder (default 60 s, timeout up to 300).", ["command", "timeout"], "write", shell, lambda x: "Run shell: " + str(x.get("command", ""))[:120])
         a("python_run", "Run Python code in the workspace folder (60 s limit).", ["code"], "write", py, lambda x: "Run Python (%d chars): %s" % (len(str(x.get("code", ""))), str(x.get("code", "")).strip().splitlines()[0][:80] if str(x.get("code", "")).strip() else ""))
+
+        def pr_start(x):
+            return self.proc_start(x.get("name"), x.get("command", ""), str(x.get("autostart", "true")).lower() != "false")
+
+        def pr_list(x):
+            rows = self.proc_rows()
+            return "\n".join("%s: %s%s | %s" % (r["name"], ("running %ds pid %d" % (r["up"], r["pid"])) if r["running"] else ("stopped (exit %s)" % r["code"]),
+                                                 (", restarts %d" % r["restarts"]) if r["restarts"] else "", r["cmd"][:80]) for r in rows) or "No background processes."
+
+        a("proc_start", "Run a command in the background on the server and keep it alive: a bot, a web service, a long script. It restarts if it crashes and starts again after a server restart (autostart=false to disable). name + command. Max 6 at once. Only the server's one public port is reachable from outside.", ["name", "command", "autostart"], "write", pr_start,
+          lambda x: "Start background process %s: %s" % (str(x.get("name", ""))[:20], str(x.get("command", ""))[:100]))
+        a("proc_list", "List background processes and their state.", [], "read", pr_list)
+        a("proc_logs", "Last lines of a background process log (name, optional lines).", ["name", "lines"], "read", lambda x: self.proc_logs(x.get("name"), x.get("lines", 40) or 40))
+        a("proc_stop", "Stop a background process and its autostart (name).", ["name"], "write", lambda x: self.proc_stop(x.get("name")), lambda x: None)
 
         # ---- Composio through its CLI (no REST key) ----
         def cli_path():

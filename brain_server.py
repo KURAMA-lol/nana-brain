@@ -178,6 +178,24 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, {"items": AGENT.tools.listing((q.get("path") or ["."])[0])})
             except Exception as e:
                 return self.send(400, {"error": str(e)[:150]})
+        if parts == ["v1", "procs"] and self.need_agent():
+            return self.send(200, {"items": AGENT.tools.proc_rows()})
+        if len(parts) == 4 and parts[:2] == ["v1", "procs"] and parts[3] == "logs" and self.need_agent():
+            return self.send(200, {"text": AGENT.tools.proc_logs(parts[2], 80)})
+        if parts == ["v1", "files", "raw"] and self.need_agent():
+            try:
+                data, mime, name = AGENT.tools.raw_file((q.get("path") or [""])[0])
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
+            self.send_response(200)
+            inline = mime.startswith("image/")
+            self.send_header("Content-Type", mime if inline else "application/octet-stream")
+            self.send_header("Content-Disposition", '%s; filename="%s"' % ("inline" if inline else "attachment", name.replace('"', "")))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if parts == ["v1", "files", "read"] and self.need_agent():
             try:
                 return self.send(200, {"text": AGENT.tools.read_text((q.get("path") or [""])[0])})
@@ -291,13 +309,23 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True})
         if len(parts) == 3 and parts[:2] == ["v1", "approvals"] and self.need_agent():
             return self.send(200, {"ok": AGENT.resolve(parts[2], bool(d.get("ok")))})
+        if len(parts) == 4 and parts[:2] == ["v1", "procs"] and parts[3] == "stop" and self.need_agent():
+            return self.send(200, {"result": AGENT.tools.proc_stop(parts[2])})
+        if parts == ["v1", "upload"] and self.need_agent():
+            try:
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", str(d.get("name", "")))[:80]
+                data = base64.b64decode(str(d.get("data", "")), validate=True)
+                rel = AGENT.tools.save_upload("inbox/" + name, data)
+            except Exception as e:
+                return self.send(400, {"error": str(e)[:200]})
+            return self.send(200, {"path": rel})
         if parts == ["v1", "chat"] and self.need_agent():
             text = str(d.get("text", "")).strip()[:4000]
             if not text:
                 return self.send(400, {"error": "text required"})
             AGENT.log("chat", "dashboard: " + text[:100])
             try:
-                return self.send(200, {"reply": AGENT.respond(text)})
+                return self.send(200, {"reply": AGENT.respond(text, "dashboard")})
             except Exception as e:
                 return self.send(502, {"error": str(e)[:300]})
         self.send(404, {"error": "not found"})

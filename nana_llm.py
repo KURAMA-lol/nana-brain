@@ -65,7 +65,7 @@ def normalize(raw):
             "name": str(p.get("name", t))[:40], "type": t, "base": base, "key": str(p.get("apiKey", "")).strip(), "model": model,
             "priority": int(p.get("priority", 1) or 1), "tags": str(p.get("tags", "")).lower(),
             "timeout": max(10, min(int(p.get("timeoutSec", 30) or 30), 120)),
-            "max_tokens": max(1024, min(int(p.get("maxTokens", 300) or 300), 4096)),
+            "max_tokens": max(1024, min(int(p.get("maxTokens", 300) or 300), 8192)),
             "temperature": float(p.get("temperature", 0.8) or 0.8),
         })
     out.sort(key=lambda x: x["priority"])
@@ -111,9 +111,9 @@ class LLM:
                         "cooling": self.down.get(p["name"], 0) > now})
         return res
 
-    def chat(self, system, msgs, fast=False):
+    def chat(self, system, msgs, fast=False, min_tokens=0):
         """msgs: list of (role, text). Tries providers by priority, fast-tagged ones first for quick chat."""
-        ps = self.providers()
+        ps = [dict(p, max_tokens=max(p["max_tokens"], min_tokens)) for p in self.providers()]
         if not ps:
             raise LLMError("No AI provider yet. In the Nana app open Settings > Connected Apps > Brain server and share your providers, or set LLM_API_KEY and LLM_MODEL on the server.")
         if fast:

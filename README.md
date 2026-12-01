@@ -82,3 +82,11 @@ Nana can keep things running on the server: `proc_start name command` (a bot, a 
 - **Secrets vault.** `vault_set NAME value` keeps a token. She uses it as `{{vault:NAME}}` in `http_request` and `shell_run` and never sees the value; output is scrubbed. Any server environment variable with TOKEN, KEY or SECRET in its name works the same way and is hidden from her shell and code. Sending a secret to a host that is not trusted always asks you, even with `/freedom on` or autonomy. Trusted by default: GitHub, Render, Vercel and Telegram APIs and your peers; add others with `/trust host`.
 - **Her own code.** `src_read` shows the running source, `repo_read` / `repo_write` read and commit to GitHub (Python is syntax-checked first), `code_check` tests a snippet. A host that auto-deploys from the repo redeploys on her commit. Vault secrets are copied to peers only over https.
 - **Limits.** Vercel runs short serverless functions, so it cannot host the always-on brain (it fits a status page or a watcher). Free Render sleeps when idle. She can only work in accounts and with tokens you give her; she cannot sign up for a host or pay. Up to about a minute of changes can be lost if the leader dies right after a write.
+
+## Doing things for real (v3)
+
+- Everything except pure small talk goes through the tool loop. If she says "done" without having called a tool, a check sends her back to actually do it, and "I can't" before trying is blocked the same way.
+- `say`: she texts you on her own, one or several messages. `job_start`: a background agent job that works many steps by itself, reports with `say`, survives restarts (`/jobs` lists them).
+- `tool_create`: she writes new tools (Python) for herself; they persist and move with backups. `src_patch` + `self_restart` edit her running code, `lesson_save` is her self-learning memory (also saved automatically after multi-step runs).
+- `web_download` fetches files; `telegram_api` accepts nested `file:` uploads (for example `setMyProfilePhoto` with `{"type":"static","photo":"file:p.jpg"}`).
+- `/secret NAME value` in Telegram saves a token in her vault and deletes your message; she uses it as `{{vault:NAME}}` (GitHub, Render, Vercel, anything) with no Composio needed.
